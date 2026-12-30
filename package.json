@@ -1,6 +1,6 @@
 {
   "name": "@magpie-community/opencode-raccoon-auth",
-  "version": "0.1.34-claimfix.6",
+  "version": "0.1.34-claimfix.7",
   "description": "OpenCode & Magpie provider plugin for SenseTime Raccoon (商汤小浣熊, xiaohuanxiong.com) — claimfix: automated daily credits claim (direct daily-claim API + Aliyun V2 captcha)",
   "type": "module",
   "main": "./opencode.mjs",

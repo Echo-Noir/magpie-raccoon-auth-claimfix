@@ -331,7 +331,7 @@ def run_browser_claim(token, org):
                 result["error"] = "official page has no claim button"
                 return result
             btn.first.click(timeout=5000, force=True)
-            deadline = time.time() + 38
+            deadline = time.time() + 24
             refresh_used = 0
             last_drag_at = 0.0
             while time.time() < deadline:
@@ -346,7 +346,7 @@ def run_browser_claim(token, org):
                     drag_slider(page, rect)
                     result["drags"] += 1
                     last_drag_at = time.time()
-                    for _ in range(18):
+                    for _ in range(10):
                         page.wait_for_timeout(500)
                         claims = [c for c in result["claim_responses"] if c["kind"] == "claim"]
                         if any(c["code"] in (0, 1000204, 1000205) for c in claims):
@@ -356,11 +356,11 @@ def run_browser_claim(token, org):
                     claims = [c for c in result["claim_responses"] if c["kind"] == "claim"]
                     if any(c["code"] in (0, 1000204, 1000205) for c in claims):
                         break
-                    if "验证失败" in _popup_text(page) and refresh_used < 2:
+                    if "验证失败" in _popup_text(page) and refresh_used < 1:
                         try:
                             page.click("#aliyunCaptcha-sliding-refresh", timeout=2000)
                             refresh_used += 1
-                            page.wait_for_timeout(900)
+                            page.wait_for_timeout(600)
                         except Exception:
                             pass
                     continue
@@ -382,6 +382,84 @@ def run_browser_claim(token, org):
                 pass
 
 
+def ensure_work_agreement(token, org):
+    """Accept the RaccoonWork additional terms when a new account has not yet. NEW in 2026-12 accounts."""
+    try:
+        st, j = api("GET", "/api/iam/v1/products/work/access", token, org, timeout=20)
+        data = (j.get("data") or {}) if isinstance(j, dict) else {}
+        if st == 200 and isinstance(j, dict) and j.get("code") == "OK" and data.get("allowed") is True:
+            return True
+        needs = st == 403 or (isinstance(j, dict) and j.get("code") == "AGREEMENT_REQUIRED") or data.get("allowed") is False
+        if needs:
+            st2, j2 = api("POST", "/api/iam/v1/products/work/agreements/confirm", token, org, {}, timeout=20)
+            ok = st2 == 200 and isinstance(j2, dict) and j2.get("code") == "OK"
+            log("work-agreement-confirm", http=st2, ok=ok)
+            return ok
+    except Exception as e:
+        log("work-agreement-error", error=str(e)[:160])
+    return False
+
+
+def run_direct_claim(token, org):
+    """Agent2API-style direct flow: API prepare -> injected official Aliyun V2 widget -> API daily-claim."""
+    status, prep = api("POST", "/api/web/points/v2/daily-claim/prepare", token, org, {}, timeout=25)
+    if status == 401:
+        raise AuthError("登录态已失效（HTTP 401）")
+    pdata = prep.get("data") if isinstance(prep, dict) else None
+    if status != 200 or (isinstance(prep, dict) and prep.get("code") not in (0, None)) or not isinstance(pdata, dict) or not pdata.get("claim_token"):
+        raise RuntimeError("prepare failed: HTTP %s code=%s message=%s" % (status, (prep or {}).get("code"), (prep or {}).get("message")))
+    claim_token = str(pdata["claim_token"])
+    expected = int(pdata.get("points") or 300)
+    from playwright.sync_api import sync_playwright
+    result = {"browser": True, "mode": "direct-api", "drags": 0, "params": 0, "claims": [], "expected": expected}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-blink-features=AutomationControlled", "--lang=zh-CN"])
+        try:
+            ctx = browser.new_context(locale="zh-CN", viewport={"width": 1366, "height": 900}, user_agent=UA)
+            page = ctx.new_page()
+            page.goto(SITE + "/", wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(1200)
+            setup = page.evaluate(JS_SETUP, {"token": token, "claimToken": claim_token, "org": org})
+            if not setup or not setup.get("ok"):
+                result["error"] = "captcha widget setup failed"
+                return result
+            for _ in range(40):
+                page.wait_for_timeout(250)
+                if page.evaluate("window.__claimState.phase === 'ready'"): break
+            page.wait_for_timeout(300)
+            page.click("#captcha-trigger", timeout=5000)
+            deadline = time.time() + 32
+            last_drag_for = -1
+            while time.time() < deadline:
+                page.wait_for_timeout(400)
+                st = page.evaluate("() => { const s = window.__claimState || {}; return { subs: s.submissions || [], done: !!s.done, error: s.error || null, closed: !!s.closed }; }")
+                subs = st.get("subs") or []
+                result["params"] = len(subs)
+                if subs:
+                    last = subs[-1]; result["last"] = last
+                    code = last.get("code")
+                    if code == 0 or code == 1000204 or code == 1000205 or st.get("done") or st.get("closed"):
+                        break
+                rect = _slider_rect(page)
+                if rect and len(subs) != last_drag_for:
+                    page.wait_for_timeout(650)
+                    rect = _slider_rect(page) or rect
+                    drag_slider(page, rect)
+                    result["drags"] += 1; last_drag_for = len(subs)
+                    page.wait_for_timeout(700)
+                    continue
+                if not rect and subs:
+                    last = subs[-1]
+                    if last.get("code") not in (1000201, 1000206): break
+            st = page.evaluate("window.__claimState || {}")
+            result["claims"] = [{"code": x.get("code"), "biz": x.get("biz")} for x in (st.get("submissions") or [])]
+            if not result.get("last") and result["claims"]: result["last"] = (st.get("submissions") or [])[-1]
+            if st.get("error") and not result.get("last"): result["error"] = st.get("error")
+            return result
+        finally:
+            try: browser.close()
+            except Exception: pass
+
 def main():
     started = time.time()
     token, org, account_id = load_input()
@@ -390,7 +468,14 @@ def main():
         print(json.dumps({"ok": False, "outcome": "failed", "message": "no raccoon token in magpie plugin-auth.json"}, ensure_ascii=True))
         return
     try:
-        before = grant_points(token, org, today)
+        ensure_work_agreement(token, org)
+        before = 0
+        try:
+            before = grant_points(token, org, today)
+        except AuthError:
+            raise
+        except Exception as e:
+            log("bills-unavailable-before", error=str(e)[:120])
         if before > 0 and not FORCE_BROWSER:
             res = {"ok": True, "outcome": "done", "already": True, "credit": before, "bill_points": before,
                    "message": "今日积分 +%d（账单已入账）" % before}
@@ -407,13 +492,15 @@ def main():
         claim_status = dpc.get("status") if dpc.get("enabled") is True else ""
         if not FORCE_BROWSER:
             if not dpc.get("enabled"):
-                after = grant_points(token, org, today)
+                try: after = grant_points(token, org, today)
+                except Exception: after = 0
                 res = {"ok": True, "outcome": "claimed" if after else "inactive", "credit": after, "bill_points": after,
                        "message": ("今日积分 +%d" % after) if after else "今日未见积分入账，尚未确认领取"}
                 log("legacy-path", outcome=res["outcome"], credit=after)
                 print(json.dumps(res, ensure_ascii=True)); return
             if claim_status == "claimed":
-                after = grant_points(token, org, today)
+                try: after = grant_points(token, org, today)
+                except Exception: after = 0
                 res = {"ok": True, "outcome": "done", "already": True, "credit": after or int(dpc.get("points") or 0),
                        "bill_points": after, "message": "今日每日积分已领取" + (("（今日积分 +%d）" % after) if after else "")}
                 log("done-setting", credit=res["credit"])
@@ -423,7 +510,7 @@ def main():
                 log("inactive", status=claim_status)
                 print(json.dumps(res, ensure_ascii=True)); return
         expected = int(dpc.get("points") or 300)
-        br = run_browser_claim(token, org)
+        br = run_direct_claim(token, org)
         last = br.get("last") or {}
         code = last.get("code")
         bcode = last.get("biz")

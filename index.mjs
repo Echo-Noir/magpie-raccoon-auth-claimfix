@@ -8,7 +8,7 @@
 
 import { createHash, createCipheriv, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
@@ -1382,6 +1382,20 @@ function dailyPoolLimit(bills, dailyRemain, dailyUnexpired) {
   return known ? dailyUnexpired : Math.max(DAILY_POOL_CAP, dailyRemain, dailyUnexpired)
 }
 
+let usageActive = 0
+const usageQueue = []
+async function limitedUsage(token, account = "") {
+  // Magpie asks usage for every account at once; cap parallel vendor calls so
+  // one burst can't starve the plugin host and turn every card into a timeout.
+  if (usageActive >= 2) await new Promise((resolve) => usageQueue.push(resolve))
+  usageActive++
+  try { return await queryUsage(token, account) } finally {
+    usageActive--
+    const next = usageQueue.shift()
+    if (next) next()
+  }
+}
+
 async function queryUsage(token, account = "") {
   const [pool, entitlement, bills] = await Promise.all([
     availablePoints(token),
@@ -2187,8 +2201,54 @@ function turnOf(session, body) {
   return `${session}-turn-${users.length}`
 }
 
-// ---- Plugin export ----------------------------------------------------------
+// ---- One-click batch check-in watcher ---------------------------------------
+// Launches a hidden, independent helper that watches plugins.json options.checkinTrigger,
+// runs real auth.checkin for the selected accounts and writes checkinResult back.
+function ensureRaccoonCheckinWatcher() {
+  if (process.env.RACCOON_CLAIM_NO_WATCHER === "1") return
+  try {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const watcher = join(here, "raccoon-watcher.mjs")
+    if (!existsSync(watcher)) return
+    const nodes = [process.env.RACCOON_NODE, "F:\\node.exe", "node"].filter(Boolean)
+    for (const node of nodes) {
+      if (node.includes(":") && !existsSync(node)) continue
+      try {
+        if (process.platform === "win32") {
+          // Launch through wscript + WScript.Shell.Run(...,0): completely hidden (no cmd window),
+          // and WMI puts node outside the magpie plugin-host process tree so host restarts
+          // cannot kill the watcher mid-run.
+          const q = (x) => "'" + String(x).replace(/'/g, "''") + "'"
+          const launcher = join(here, "raccoon-watcher-hidden.vbs")
+          let cmdline
+          if (existsSync(launcher)) {
+            cmdline = '"wscript.exe" //B //Nologo "' + launcher + '" "' + String(node) + '" "' + watcher + '"'
+          } else {
+            // Fallback: PowerShell hidden Start-Process (still no console window).
+            const ps0 = "Start-Process -FilePath " + q(node) + " -ArgumentList " + q(watcher) + " -WindowStyle Hidden"
+            spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps0], { windowsHide: true, timeout: 15000 })
+            break
+          }
+          const ps = "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=" + q(cmdline) + "} | Out-Null"
+          spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+            windowsHide: true, timeout: 15000,
+            env: { ...process.env, RACCOON_CLAIM_NO_WATCHER: "1", RACCOON_PLUGIN_DIR: here },
+          });
+        } else {
+          const child = spawn(node, [watcher], {
+            detached: true, stdio: "ignore", windowsHide: true,
+            env: { ...process.env, RACCOON_CLAIM_NO_WATCHER: "1", RACCOON_PLUGIN_DIR: here },
+          })
+          child.unref()
+        }
+        break
+      } catch {}
+    }
+  } catch {}
+}
+ensureRaccoonCheckinWatcher()
 
+// ---- Plugin export ----------------------------------------------------------
 export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
   hostTakesActionRequired = magpie?.checkinActionRequired === true
   const saveAuth = async (next) => {
@@ -2385,13 +2445,13 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}) => {
           let { a, didRenew } = await currentAuth(client, auth, false, { getAuth })
           let result
           try {
-            result = await queryUsage(a.access, usageAccount(a))
+            result = await limitedUsage(a.access, usageAccount(a))
           } catch (e) {
             if (e?.status === 401 && a.refresh && a.source !== "desktop") {
               const retryAuth = await currentAuth(client, a, true, { getAuth })
               a = retryAuth.a
               didRenew = true
-              result = await queryUsage(a.access, usageAccount(a))
+              result = await limitedUsage(a.access, usageAccount(a))
             } else {
               throw e
             }

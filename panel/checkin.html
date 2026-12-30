@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>小浣熊一键签到</title>
+<link rel="stylesheet" href="checkin.css">
+<script src="_magpie/bridge.js"></script>
+<script src="checkin.js" defer></script>
+</head>
+<body>
+<section class="rc">
+  <div class="rc-head">
+    <div>
+      <h3>小浣熊每日签到</h3>
+      <p class="rc-sub">勾选账号后点「一键签到」；全选默认打开。</p>
+    </div>
+    <div class="rc-actions">
+      <label class="rc-all"><input type="checkbox" id="rc-all" checked> 全选账号</label>
+      <button type="button" id="rc-run" class="rc-btn rc-primary">一键签到</button>
+    </div>
+  </div>
+  <div id="rc-list" class="rc-list"><p class="rc-muted">正在读取账号…</p></div>
+  <div class="rc-foot">
+    <span id="rc-msg" class="rc-msg" role="status" aria-live="polite"></span>
+    <button type="button" id="rc-refresh" class="rc-btn">刷新</button>
+  </div>
+  <div id="rc-results" class="rc-results"></div>
+</section>
+</body>
+</html>
